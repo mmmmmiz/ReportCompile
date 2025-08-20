@@ -1,0 +1,180 @@
+function runSummaryFromSheet() {
+  const ui = SpreadsheetApp.getUi();
+  const uiBook = SpreadsheetApp.getActiveSpreadsheet();
+  const uiSheet = uiBook.getActiveSheet();
+  const resultSheetName = "結果";
+
+  // 入力値の取得
+  const folderId = uiSheet.getRange("B1").getValue().trim();
+  const targetSheetName = uiSheet.getRange("B2").getValue().trim();
+  const outputFileName = uiSheet.getRange("B3").getValue().trim();
+
+  // 入力値が不足していないかチェック
+  if (!folderId || !targetSheetName || !outputFileName) {
+    ui.alert("B1: フォルダID、B2: 対象シート名、B3: 出力ファイル名 をすべて入力してください");
+    return;
+  }
+
+  const folder = DriveApp.getFolderById(folderId);
+  const files = folder.getFiles();
+  const summaryMap = new Map();
+  const processedFileNames = [];
+
+  // 各ファイルの処理
+  while (files.hasNext()) {
+    const file = files.next();
+    const fileName = file.getName();
+
+    // 【***】形式のファイル名のみ対象とする
+    if (!fileName.match(/^【[^】]+】.+/)) continue;
+
+    // 作業者名の抽出（【名前】形式）
+    const workerMatch = fileName.match(/【(.+?)】/);
+    const workerName = workerMatch ? workerMatch[1] : null;
+    if (!workerName) continue;
+
+    // スプレッドシート以外はスキップ
+    if (file.getMimeType() !== MimeType.GOOGLE_SHEETS) continue;
+
+    const ss = SpreadsheetApp.openById(file.getId());
+    const sheet = ss.getSheetByName(targetSheetName);
+    if (!sheet) continue;
+
+    const data = sheet.getDataRange().getValues();
+    if (data.length < 2) continue;
+
+    const headers = data[0];
+    const titleIdx = findColumnIndexByKeyword(headers, "作品名");
+    const taskIdx = findColumnIndexByKeyword(headers, "作業項目", true);
+    const countIdx = findColumnIndexByKeyword(headers, "数量");
+
+    if (titleIdx === -1 || taskIdx === -1 || countIdx === -1) continue;
+
+    let currentTitle = "";
+    let hasValidData = false;
+
+    // データ行の処理
+    for (let i = 1; i < data.length; i++) {
+      const row = data[i];
+      const rawTitle = row[titleIdx];
+      const title = rawTitle !== "" ? rawTitle : currentTitle;
+      const task = row[taskIdx];
+      const count = Number(row[countIdx]);
+
+      if (!title || !task || isNaN(count)) continue;
+      currentTitle = title;
+
+      const key = `${workerName}|${title}|${task}`;
+      const prev = summaryMap.get(key) || 0;
+      summaryMap.set(key, prev + count);
+      hasValidData = true;
+    }
+
+    // 有効なデータがあれば記録
+    if (hasValidData) {
+      processedFileNames.push([workerName, fileName, file.getUrl()]);
+    }
+  }
+
+  // データがなかった場合
+  if (summaryMap.size === 0) {
+    ui.alert("有効なデータが見つかりませんでした。");
+    return;
+  }
+
+  // 集計結果を配列に変換
+  const summaryData = Array.from(summaryMap.entries()).map(([key, count]) => {
+    const [worker, title, task] = key.split("|");
+    return [worker, title, task, count];
+  });
+
+  // 出力先フォルダの取得
+  const currentFileId = uiBook.getId();
+  const parents = DriveApp.getFileById(currentFileId).getParents();
+  if (!parents.hasNext()) {
+    ui.alert("実行シートの親フォルダが見つかりませんでした。");
+    return;
+  }
+  const parent = parents.next();
+
+  // 出力ファイルの存在確認と上書き確認
+  const existingFiles = parent.getFilesByName(outputFileName);
+  if (existingFiles.hasNext()) {
+    const response = ui.alert(
+      `同じ名前のファイル「${outputFileName}」がすでに存在します。\n\n上書きしますか？`,
+      ui.ButtonSet.OK_CANCEL
+    );
+    if (response !== ui.Button.OK) {
+      ui.alert("処理をキャンセルしました。");
+      return;
+    }
+    while (existingFiles.hasNext()) {
+      const f = existingFiles.next();
+      parent.removeFile(f);
+      DriveApp.getRootFolder().removeFile(f);
+    }
+  }
+
+  // 出力ファイル作成
+  const outputSS = SpreadsheetApp.create(outputFileName);
+  const outputFile = DriveApp.getFileById(outputSS.getId());
+  parent.addFile(outputFile);
+  DriveApp.getRootFolder().removeFile(outputFile);
+
+  // 出力シートへの書き込み
+  const sheet = outputSS.getActiveSheet();
+  sheet.appendRow(["作業者名", "作品名", "作業項目", "数量"]);
+  sheet.getRange(2, 1, summaryData.length, 4).setValues(summaryData);
+
+  // スタイル設定（罫線・背景色）
+  const lastRow = summaryData.length + 1;
+  const range = sheet.getRange(1, 1, lastRow, 4);
+  range.setBorder(true, true, true, true, true, true);
+  const headerRange = sheet.getRange(1, 1, 1, 4);
+  headerRange.setBackground("#e0e0e0").setFontWeight("bold");
+
+  // 出力先URLをUIシートに記録
+  uiSheet.getRange("B5").setValue(outputSS.getUrl());
+
+  // 結果シートにファイル名・URL一覧出力
+  let resultSheet = uiBook.getSheetByName(resultSheetName);
+  if (!resultSheet) resultSheet = uiBook.insertSheet(resultSheetName);
+  resultSheet.clearContents();
+
+  resultSheet.getRange("A1").setValue("作業者名");
+  resultSheet.getRange("B1").setValue("ファイル名");
+  resultSheet.getRange("C1").setValue("URL");
+  resultSheet.getRange(6, 1, processedFileNames.length, 3).setValues(processedFileNames);
+
+  const listRange = resultSheet.getRange(5, 1, processedFileNames.length + 1, 3);
+  listRange.setBorder(true, true, true, true, true, true);
+  resultSheet.getRange(5, 1, 1, 3).setBackground("#e0e0e0").setFontWeight("bold");
+
+  ui.alert("集計完了しました！");
+}
+
+// 指定したキーワードにマッチする列のインデックスを取得
+function findColumnIndexByKeyword(headers, keyword, partial = false) {
+  for (let i = 0; i < headers.length; i++) {
+    if (typeof headers[i] !== 'string') continue;
+    if (partial) {
+      if (headers[i].includes(keyword)) return i;
+    } else {
+      if (headers[i] === keyword) return i;
+    }
+  }
+  return -1;
+}
+
+function extractFolderIdFromUrl() {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  const url = sheet.getRange("B1").getValue();
+
+  const match = url.match(/[-\\w]{25,}/); // フォルダIDのパターン
+  if (match) {
+    sheet.getRange("B1").setValue(match[0]);
+    SpreadsheetApp.getUi().alert("フォルダIDを抽出しました: " + match[0]);
+  } else {
+    SpreadsheetApp.getUi().alert("フォルダIDがURLから検出できませんでした。");
+  }
+}
